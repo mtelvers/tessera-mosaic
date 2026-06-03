@@ -1,0 +1,5 @@
+_build/
+_opam/
+*.png
+!docs/*.png
+.day10

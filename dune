@@ -1,0 +1,5 @@
+(executable
+ (name mosaic)
+ (public_name tessera-mosaic)
+ (package tessera-mosaic)
+ (libraries gdal npy unix bigarray cmdliner))
