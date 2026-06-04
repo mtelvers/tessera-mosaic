@@ -62,6 +62,9 @@ let scale s v = Array.map (fun x -> s *. x) v
 let sub a b = Array.init (Array.length a) (fun i -> a.(i) -. b.(i))
 let mat_vec m v = Array.map (fun row -> dot row v) m
 
+type mode = First3 | Last3 | Pca_mode
+let mode_to_string = function First3 -> "first3" | Last3 -> "last3" | Pca_mode -> "pca"
+
 type renderer =
   | Channels of int array
   | Pca of { mean : float array; pcs : float array array;
@@ -80,23 +83,18 @@ let compute_pca tiles ~total_sample =
   Random.init 42;
   let n_tiles = max 1 (List.length tiles) in
   let per_tile = max 1 (total_sample / n_tiles) in
-  let samples = ref [] and c_ref = ref 0 in
-  List.iter (fun (_, _, path) ->
+  let sample_tile path =
     let data = ok (Npy.load path) in
     let scales = ok (Npy.load (scales_path path)) in
     let h, w, c = match data.Npy.shape with
       | [| h; w; c |] -> (h, w, c) | _ -> failwith "expected 3D array" in
-    c_ref := c;
     let np = h * w in
     let step = max 1 (np / per_tile) in
-    let k = ref 0 in
-    while !k < per_tile && !k * step < np do
-      samples := pixel_scaled data scales c (!k * step) :: !samples;
-      incr k
-    done
-  ) tiles;
-  let samples = Array.of_list !samples in
-  let c = !c_ref in
+    let n = min per_tile (1 + (np - 1) / step) in
+    (c, Array.init n (fun k -> pixel_scaled data scales c (k * step))) in
+  let batches = List.map (fun (_, _, path) -> sample_tile path) tiles in
+  let c = match batches with (c, _) :: _ -> c | [] -> 0 in
+  let samples = Array.concat (List.map snd batches) in
   let ns = Array.length samples in
   Printf.printf "pca: %d sample pixels x %d channels\n%!" ns c;
   let mean = Array.make c 0. in
@@ -127,7 +125,7 @@ let compute_pca tiles ~total_sample =
   let lo = Array.make 3 0. and hi = Array.make 3 0. in
   for d = 0 to 2 do
     let proj = Array.map (fun px -> dot (sub px mean) pcs.(d)) samples in
-    Array.sort compare proj;
+    Array.sort Float.compare proj;
     let idx p = max 0 (min (ns - 1) (int_of_float (p /. 100. *. float_of_int (ns - 1)))) in
     lo.(d) <- proj.(idx 2.); hi.(d) <- proj.(idx 98.)
   done;
@@ -228,25 +226,22 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
               else utm_epsg ((lon0 +. lon_max) /. 2.) ((lat0 +. lat_max) /. 2.) in
   Printf.printf "mode=%s  region %dx%d centres [%.2f,%.2f]..[%.2f,%.2f]  \
                  target EPSG=%d  res=%.1fm\n%!"
-    mode nx ny lon0 lat0 lon_max lat_max depsg res;
+    (mode_to_string mode) nx ny lon0 lat0 lon_max lat_max depsg res;
 
   (* enumerate present tiles, ordered SW->NE *)
   let tiles =
-    let acc = ref [] in
-    for cx = nx - 1 downto 0 do
-      for ry = ny - 1 downto 0 do
+    List.init nx Fun.id |> List.concat_map (fun cx ->
+      List.init ny Fun.id |> List.filter_map (fun ry ->
         let lon = lon_of cx and lat = lat_of ry in
         let name = Printf.sprintf "grid_%.2f_%.2f" lon lat in
         let path = Filename.concat (Filename.concat root name) (name ^ ".npy") in
-        if Sys.file_exists path then acc := (lon, lat, path) :: !acc
-      done
-    done; !acc in
+        if Sys.file_exists path then Some (lon, lat, path) else None)) in
   Printf.printf "%d tiles present (of %d)\n%!" (List.length tiles) (nx * ny);
 
   let renderer = match mode with
-    | "last3" -> Channels [| -3; -2; -1 |]   (* negative = resolved per-tile below *)
-    | "pca" -> compute_pca tiles ~total_sample:100000
-    | _ -> Channels [| 0; 1; 2 |] in
+    | Last3 -> Channels [| -3; -2; -1 |]   (* negative = resolved per-tile below *)
+    | Pca_mode -> compute_pca tiles ~total_sample:100000
+    | First3 -> Channels [| 0; 1; 2 |] in
 
   let (x0, ymn, x1, ymx) =
     bounds_4326_to depsg ~w:(lon0 -. 0.05) ~s:(lat0 -. 0.05)
@@ -339,8 +334,8 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
   if want_png then begin
     let _ = ok (Gdal.Dataset.translate ods ~dst_filename:out [ "-of"; "PNG" ]) in
     Gdal.Dataset.close ods;
-    (try Sys.remove tif with _ -> ());
-    (try Sys.remove (tif ^ ".aux.xml") with _ -> ());
+    (try Sys.remove tif with Sys_error _ -> ());
+    (try Sys.remove (tif ^ ".aux.xml") with Sys_error _ -> ());
     Printf.printf "wrote %s (%dx%d)\n%!" out cw ch
   end else begin
     Gdal.Dataset.close ods;
@@ -387,9 +382,10 @@ let res =
   Arg.(value & opt float 20. & info [ "res" ] ~docv:"M" ~doc)
 
 let mode =
+  let modes = [ "first3", First3; "last3", Last3; "pca", Pca_mode ] in
   let doc = "RGB source: $(b,first3) (default), $(b,last3), or $(b,pca) \
              (shared PCA basis across the region)." in
-  Arg.(value & opt string "first3" & info [ "mode" ] ~docv:"MODE" ~doc)
+  Arg.(value & opt (enum modes) First3 & info [ "mode" ] ~docv:"MODE" ~doc)
 
 let dst_epsg =
   let doc = "Target CRS EPSG code (0 = auto: UTM zone of region centre)." in
