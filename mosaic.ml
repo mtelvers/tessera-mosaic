@@ -180,6 +180,23 @@ let mem_tile ~renderer npy_path lon lat =
   ) bufs;
   ds
 
+(* Tiles are centred at 0.1*k + 0.05 and cover the decidegree cell
+   [0.1*k, 0.1*(k+1)].  We accept arbitrary bounding-box coordinates and select
+   every cell the box overlaps.  An exact grid-line upper edge is treated as the
+   boundary between cells (so 19.5..19.7 selects 19.55 and 19.65, not 19.75);
+   the lower edge is inclusive.  A single value (no far corner) snaps to the one
+   cell containing it, keeping the supplied --nx/--ny tile count. *)
+let eps = 1e-9
+let centre_of_index k = r2 (float_of_int k *. 0.1 +. 0.05)
+let axis_range c0 c1_opt n =
+  match c1_opt with
+  | None -> (int_of_float (Float.floor (c0 *. 10. +. eps)), n)
+  | Some c1 ->
+    let lo = Float.min c0 c1 and hi = Float.max c0 c1 in
+    let kmin = int_of_float (Float.floor (lo *. 10. +. eps)) in
+    let kmax = int_of_float (Float.floor (hi *. 10. -. eps)) in
+    (kmin, kmax - kmin + 1)
+
 let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
   if root = "" then (prerr_endline "--root is required"; exit 1);
   Gdal.init ();
@@ -198,9 +215,10 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
       end
   in
 
-  (* corners override --nx/--ny *)
-  let nx = match lon1 with Some l -> int_of_float (Float.round ((l -. lon0) /. 0.1)) + 1 | None -> nx in
-  let ny = match lat1 with Some l -> int_of_float (Float.round ((l -. lat0) /. 0.1)) + 1 | None -> ny in
+  (* Snap the requested box to whole tile cells; corners override --nx/--ny. *)
+  let (kx0, nx) = axis_range lon0 lon1 nx in
+  let (ky0, ny) = axis_range lat0 lat1 ny in
+  let lon0 = centre_of_index kx0 and lat0 = centre_of_index ky0 in
   if nx < 1 || ny < 1 then (prerr_endline "empty region"; exit 1);
 
   let lon_of cx = r2 (lon0 +. 0.1 *. float_of_int cx) in
@@ -208,7 +226,9 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
   let lon_max = lon_of (nx - 1) and lat_max = lat_of (ny - 1) in
   let depsg = if dst_epsg <> 0 then dst_epsg
               else utm_epsg ((lon0 +. lon_max) /. 2.) ((lat0 +. lat_max) /. 2.) in
-  Printf.printf "mode=%s  region %dx%d  target EPSG=%d  res=%.1fm\n%!" mode nx ny depsg res;
+  Printf.printf "mode=%s  region %dx%d centres [%.2f,%.2f]..[%.2f,%.2f]  \
+                 target EPSG=%d  res=%.1fm\n%!"
+    mode nx ny lon0 lat0 lon_max lat_max depsg res;
 
   (* enumerate present tiles, ordered SW->NE *)
   let tiles =
@@ -335,19 +355,23 @@ let root =
   Arg.(value & opt string "" & info [ "root" ] ~docv:"DIR" ~doc)
 
 let lon0 =
-  let doc = "South-west-corner tile centre longitude." in
+  let doc = "South-west-corner longitude of the bounding box (any value; \
+             snapped to the 0.1 deg tile grid)." in
   Arg.(value & opt float 0. & info [ "lon0" ] ~docv:"LON" ~doc)
 
 let lat0 =
-  let doc = "South-west-corner tile centre latitude." in
+  let doc = "South-west-corner latitude of the bounding box (any value; \
+             snapped to the 0.1 deg tile grid)." in
   Arg.(value & opt float 0. & info [ "lat0" ] ~docv:"LAT" ~doc)
 
 let lon1 =
-  let doc = "North-east-corner tile centre longitude (overrides --nx)." in
+  let doc = "North-east-corner longitude of the bounding box (overrides --nx); \
+             every tile the box overlaps is included." in
   Arg.(value & opt (some float) None & info [ "lon1" ] ~docv:"LON" ~doc)
 
 let lat1 =
-  let doc = "North-east-corner tile centre latitude (overrides --ny)." in
+  let doc = "North-east-corner latitude of the bounding box (overrides --ny); \
+             every tile the box overlaps is included." in
   Arg.(value & opt (some float) None & info [ "lat1" ] ~docv:"LAT" ~doc)
 
 let nx =

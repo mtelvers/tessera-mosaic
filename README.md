@@ -45,7 +45,7 @@ tessera-mosaic --root <embeddings-root> \
   --lon0 4.45 --lat0 52.15 --nx 5 --ny 5 \
   --res 20 --mode first3 --out amsterdam.png
 
-# or by corners (SW + NE tile centres)
+# or by a bounding box (any coordinates; snapped to whole tiles)
 tessera-mosaic --root <embeddings-root> \
   --lon0 4.45 --lat0 52.15 --lon1 4.85 --lat1 52.55 \
   --mode pca --out amsterdam_pca.png
@@ -54,9 +54,9 @@ tessera-mosaic --root <embeddings-root> \
 | flag | meaning |
 |------|---------|
 | `--root DIR` | root of the embeddings tree (`grid_<lon>_<lat>/` subdirs) |
-| `--lon0/--lat0` | south-west-corner tile centre |
-| `--lon1/--lat1` | north-east-corner tile centre (overrides `--nx/--ny`) |
-| `--nx/--ny` | number of tiles east / north (used when corners omitted) |
+| `--lon0/--lat0` | south-west corner of the bounding box (any value; snapped to the tile grid) |
+| `--lon1/--lat1` | north-east corner of the bounding box (overrides `--nx/--ny`); every overlapped tile is included |
+| `--nx/--ny` | number of tiles east / north (used when the NE corner is omitted) |
 | `--res M` | output resolution in metres (default 20) |
 | `--mode` | `first3` (default), `last3`, or `pca` |
 | `--dst-epsg EPSG` | target CRS; `0` (default) auto-picks the UTM zone of the region centre. Use e.g. `27700` (OSGB) or `3857` for wide multi-zone regions |
@@ -79,8 +79,14 @@ pass an appropriate national/continental CRS via `--dst-epsg`.
 
 ### Notes
 
-- **Tile centres are on the `x.x5` grid** (`grid_4.65_52.15`), so `--lon0/--lat0`
-  (and `--lon1/--lat1`) must be values like `52.15`, `-8.05` — not `52.1` / `-8.0`.
+- **Coordinates are a bounding box, snapped to the tile grid.** Tile centres sit
+  on the `x.x5` grid (`grid_4.65_52.15`), each covering the `0.1°` cell
+  `[centre±0.05]`. Any `--lon0/--lat0`/`--lon1/--lat1` values are accepted: the
+  tool selects every tile cell the box overlaps. The lower (SW) edge is inclusive
+  and an upper (NE) edge landing exactly on a grid line belongs to the cell below
+  it, so `--lat0 19.5 --lat1 19.7` selects the `19.55` and `19.65` rows (not
+  `19.75`), and `19.61` falls in the `19.65` tile. The chosen centre box is
+  printed at startup.
 - **Negative coordinates** must use the `--opt=value` form (`--lon0=-8.05`), because
   cmdliner otherwise reads the leading `-` as an option.
 - **Memory** is bounded by `--max-ram` (default: 70% of usable system RAM, detected
