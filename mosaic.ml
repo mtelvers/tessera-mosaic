@@ -24,6 +24,13 @@
 
 let ok = function Ok x -> x | Error m -> failwith m
 
+(* "s3://bucket/prefix/..." -> ("bucket", "prefix/...") (prefix may be "") *)
+let parse_s3_url s =
+  let rest = String.sub s 5 (String.length s - 5) in
+  match String.index_opt rest '/' with
+  | None -> (rest, "")
+  | Some i -> (String.sub rest 0 i, String.sub rest (i + 1) (String.length rest - i - 1))
+
 let utm_epsg lon lat =
   let z = int_of_float (floor ((lon +. 180.) /. 6.)) + 1 in
   (if lat >= 0. then 32600 else 32700) + z
@@ -82,10 +89,16 @@ let scales_path npy_path = Filename.remove_extension npy_path ^ "_scales.npy"
    representative, not exhaustive: sampling every tile in a large region means
    loading hundreds of GB to keep a few pixels each.  Instead draw the sample
    from a bounded random subset of [max_tiles] tiles, taking proportionally more
-   pixels from each. *)
-let compute_pca tiles ~total_sample ~max_tiles ~stride =
+   pixels from each.
+
+   [load key] returns a tile's (row-decimated) array, or [None] if it is absent
+   or fails to load; [pmap] maps the sampler over the chosen tiles (sequentially
+   for local files, concurrently for S3).  Tiles that fail to load are skipped,
+   so an over-broad candidate set (e.g. an S3 region with sea cells) still
+   yields a usable sample. *)
+let compute_pca keys ~total_sample ~max_tiles ~load ~pmap =
   Random.init 42;
-  let arr = Array.of_list tiles in
+  let arr = Array.of_list keys in
   let n_all = Array.length arr in
   let n_use = min n_all (max 1 max_tiles) in
   (* partial Fisher-Yates: move [n_use] random tiles to the front *)
@@ -94,20 +107,23 @@ let compute_pca tiles ~total_sample ~max_tiles ~stride =
     let t = arr.(i) in arr.(i) <- arr.(j); arr.(j) <- t
   done;
   let per_tile = max 1 (total_sample / n_use) in
-  let sample_tile path =
-    let data = ok (Npy.load_strided path ~stride) in
-    let scales = ok (Npy.load_strided (scales_path path) ~stride) in
-    let h, w, c = match data.Npy.shape with
-      | [| h; w; c |] -> (h, w, c) | _ -> failwith "expected 3D array" in
-    let np = h * w in
-    let step = max 1 (np / per_tile) in
-    let n = min per_tile (1 + (np - 1) / step) in
-    (c, Array.init n (fun k -> pixel_scaled data scales c (k * step))) in
-  let batches = List.init n_use (fun i -> let (_, _, p) = arr.(i) in sample_tile p) in
+  let sample_tile key =
+    match load key, load (scales_path key) with
+    | Some data, Some scales ->
+      let h, w, c = match data.Npy.shape with
+        | [| h; w; c |] -> (h, w, c) | _ -> failwith "expected 3D array" in
+      let np = h * w in
+      let step = max 1 (np / per_tile) in
+      let n = min per_tile (1 + (np - 1) / step) in
+      Some (c, Array.init n (fun k -> pixel_scaled data scales c (k * step)))
+    | _ -> None in
+  let chosen = List.init n_use (fun i -> arr.(i)) in
+  let batches = List.filter_map Fun.id (pmap sample_tile chosen) in
   let c = match batches with (c, _) :: _ -> c | [] -> 0 in
   let samples = Array.concat (List.map snd batches) in
   let ns = Array.length samples in
-  Printf.printf "pca: sampled %d of %d present tiles\n%!" n_use n_all;
+  Printf.printf "pca: sampled %d tiles (%d of %d candidates loaded)\n%!"
+    (List.length batches) (List.length batches) n_use;
   Printf.printf "pca: %d sample pixels x %d channels\n%!" ns c;
   let mean = Array.make c 0. in
   Array.iter (fun px -> for j = 0 to c - 1 do mean.(j) <- mean.(j) +. px.(j) done) samples;
@@ -143,19 +159,22 @@ let compute_pca tiles ~total_sample ~max_tiles ~stride =
   done;
   Pca { mean; pcs; lo; hi }
 
-(* Build an in-memory georeferenced 3-band RGB dataset for one tile.
+(* Build an in-memory georeferenced 3-band RGB dataset for one tile from its
+   already-loaded (row-decimated) [data] array and, for PCA, [scales].
 
-   [stride] decimates the native 10 m grid: only every [stride]-th row is read
-   from disk (via Npy.load_strided) and every [stride]-th column is kept, giving
-   a tile at [10*stride] m.  PCA/channel rendering is a per-pixel operation, so
-   computing it on the decimated grid and letting the warp resample is
-   equivalent in effect but reads ~stride x less data and does ~stride^2 x less
-   work.  [stride = 1] is full native resolution. *)
-let mem_tile ~renderer ~stride npy_path lon lat =
-  let data = ok (Npy.load_strided npy_path ~stride) in
+   [stride] is the decimation factor the arrays were loaded with: rows are
+   already decimated by [stride] (so [data] has [h/stride] rows), and we keep
+   every [stride]-th column here, giving a tile at [10*stride] m.  PCA/channel
+   rendering is a per-pixel operation, so computing it on the decimated grid and
+   letting the warp resample is equivalent in effect but reads ~stride x less
+   data and does ~stride^2 x less work.  [stride = 1] is full native resolution.
+
+   Loading is kept out of here so the bytes can come from a local file or from
+   S3 range requests; only the (CPU-bound) render lives in this function. *)
+let mem_tile ~renderer ~stride ~data ?scales lon lat =
   let hh, w, c = match data.Npy.shape with
     | [| hh; w; c |] -> (hh, w, c)
-    | _ -> failwith (npy_path ^ ": expected 3D array") in
+    | _ -> failwith "expected 3D array" in
   let ww = (w + stride - 1) / stride in        (* kept columns *)
   let col_of xx = xx * stride in               (* native column for kept col xx *)
   let px = float_of_int (10 * stride) in
@@ -187,8 +206,9 @@ let mem_tile ~renderer ~stride npy_path lon lat =
                  = scale * sum_j int8[j] * pc_b[j]  -  dot(mean, pc_b)
         so we precompute dot(mean, pc_b) once and accumulate the three
         component projections in a single pass over the channels. *)
-     let scales = ok (Npy.load_strided (scales_path npy_path) ~stride) in
-     let sc = Npy.to_float_array scales in
+     let sc = match scales with
+       | Some s -> Npy.to_float_array s
+       | None -> failwith "pca: scales required" in
      let p0 = pcs.(0) and p1 = pcs.(1) and p2 = pcs.(2) in
      let md0 = dot mean p0 and md1 = dot mean p1 and md2 = dot mean p2 in
      let stretch v lo hi = clamp_byte (int_of_float (255. *. (v -. lo) /. (hi -. lo +. 1e-9))) in
@@ -233,7 +253,8 @@ let axis_range c0 c1_opt n =
     let kmax = int_of_float (Float.floor (hi *. 10. -. eps)) in
     (kmin, kmax - kmin + 1)
 
-let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversample engine =
+let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversample engine
+    endpoint region profile =
   if root = "" then (prerr_endline "--root is required"; exit 1);
   (* Keep GDAL's own warp/IO single-threaded per call -- we get our parallelism
      from running many tiles concurrently across domains instead. *)
@@ -277,20 +298,30 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
                  target EPSG=%d  res=%.1fm  tile stride=%d (%dm)\n%!"
     (mode_to_string mode) nx ny lon0 lat0 lon_max lat_max depsg res stride (10 * stride);
 
-  (* enumerate present tiles, ordered SW->NE *)
+  (* enumerate tiles, ordered SW->NE.  Each tile carries the string used to
+     load it: a local file path, or an S3 object key.  Local presence is checked
+     up front; for S3 every candidate cell is kept and absence is resolved when
+     the fetch 404s (one cheap header request). *)
+  let is_s3 = String.length root >= 5 && String.sub root 0 5 = "s3://" in
+  let s3_bucket, s3_prefix =
+    if is_s3 then parse_s3_url root else ("", "") in
   let tiles =
     List.init nx Fun.id |> List.concat_map (fun cx ->
       List.init ny Fun.id |> List.filter_map (fun ry ->
         let lon = lon_of cx and lat = lat_of ry in
         let name = Printf.sprintf "grid_%.2f_%.2f" lon lat in
-        let path = Filename.concat (Filename.concat root name) (name ^ ".npy") in
-        if Sys.file_exists path then Some (lon, lat, path) else None)) in
-  Printf.printf "%d tiles present (of %d)\n%!" (List.length tiles) (nx * ny);
-
-  let renderer = match mode with
-    | Last3 -> Channels [| -3; -2; -1 |]   (* negative = resolved per-tile below *)
-    | Pca_mode -> compute_pca tiles ~total_sample:100000 ~max_tiles:256 ~stride
-    | First3 -> Channels [| 0; 1; 2 |] in
+        if is_s3 then
+          let key =
+            (if s3_prefix = "" then "" else s3_prefix ^ "/") ^ name ^ "/" ^ name ^ ".npy" in
+          Some (lon, lat, key)
+        else
+          let path = Filename.concat (Filename.concat root name) (name ^ ".npy") in
+          if Sys.file_exists path then Some (lon, lat, path) else None)) in
+  if is_s3 then
+    Printf.printf "%d candidate tiles (of %d cells; absent skipped at fetch)\n%!"
+      (List.length tiles) (nx * ny)
+  else
+    Printf.printf "%d tiles present (of %d)\n%!" (List.length tiles) (nx * ny);
 
   let (x0, ymn, x1, ymx) =
     bounds_4326_to depsg ~w:(lon0 -. 0.05) ~s:(lat0 -. 0.05)
@@ -316,19 +347,18 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
   let tiles = Array.of_list tiles in
   let total = Array.length tiles in
 
-  (* Render + warp every tile, then blit it into the shared canvas.  Tiles are
-     independent, so the heavy part (load, PCA projection, warp) runs across
-     [n_dom] domains; only the blit into [canvas] is serialised under a mutex,
-     and it is cheap relative to the per-tile work. *)
-  let render_one (lon, lat, path) =
-    (* resolve negative channel indices against this tile's channel count *)
-    let renderer = match renderer with
-      | Channels idx when Array.exists (fun i -> i < 0) idx ->
-        let (_, _, shape) = ok (Npy.read_shape path) in
-        let c = (match shape with [| _; _; c |] -> c | _ -> 0) in
-        Channels (Array.map (fun i -> if i < 0 then c + i else i) idx)
-      | r -> r in
-    let src = mem_tile ~renderer ~stride path lon lat in
+  (* resolve negative channel indices (last3) against a tile's channel count *)
+  let resolve renderer data =
+    match renderer with
+    | Channels idx when Array.exists (fun i -> i < 0) idx ->
+      let c = (match data.Npy.shape with [| _; _; c |] -> c | _ -> 0) in
+      Channels (Array.map (fun i -> if i < 0 then c + i else i) idx)
+    | r -> r in
+
+  (* CPU-only: build the decimated MEM tile, warp it onto the target grid, and
+     read back the bands ready to blit.  No I/O lives here. *)
+  let compute ~renderer ~data ~scales lon lat =
+    let src = mem_tile ~renderer ~stride ~data ?scales lon lat in
     let (tx0, ty0, tx1, ty1) =
       bounds_4326_to depsg ~w:(lon -. 0.05) ~s:(lat -. 0.05)
         ~ee:(lon +. 0.05) ~n:(lat +. 0.05) in
@@ -355,6 +385,7 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
       end else None in
     Gdal.Dataset.close src;
     result in
+
   let blit = function
     | None -> ()
     | Some (row0, col0, bw, bh, bands) ->
@@ -368,10 +399,22 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
         done
       done in
 
+  (* Load + render one tile via a [load : key -> Npy.t option] backend.  Returns
+     the blit payload, or None if the tile (or, for PCA, its scales) is absent. *)
+  let process ~renderer ~load (lon, lat, key) =
+    match load key with
+    | None -> None
+    | Some data ->
+      let renderer = resolve renderer data in
+      (match renderer with
+       | Pca _ ->
+         (match load (scales_path key) with
+          | Some scales -> compute ~renderer ~data ~scales:(Some scales) lon lat
+          | None -> None)
+       | _ -> compute ~renderer ~data ~scales:None lon lat) in
+
   let n_dom = if jobs > 0 then jobs else Domain.recommended_domain_count () in
-  let n_dom = max 1 (min n_dom total) in
-  Printf.printf "rendering %d tiles across %d %s\n%!" total n_dom
-    (match engine with `Domain -> "domains" | `Eio -> "Eio workers");
+  let n_dom = max 1 (min n_dom (max 1 total)) in
   let t0 = Unix.gettimeofday () in
   let done_ = Atomic.make 0 in
   let report () =
@@ -381,42 +424,92 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
     let eta = if rate > 0. then float_of_int (total - d) /. rate else 0. in
     Printf.printf "\r%s %d/%d tiles  %.1f tiles/s  ETA %s     %!"
       spin.(d mod Array.length spin) d total rate (fmt_dur eta) in
-  (match engine with
-   | `Domain ->
-     (* Work-stealing across raw domains; the blit into the shared canvas and
-        the progress print are serialised under a mutex. *)
-     let next = Atomic.make 0 in
-     let mtx = Mutex.create () in
-     let worker () =
-       let rec loop () =
-         let i = Atomic.fetch_and_add next 1 in
-         if i < total then begin
-           let result = render_one tiles.(i) in
-           Mutex.lock mtx; blit result; report (); Mutex.unlock mtx;
-           loop ()
-         end in
-       loop () in
-     let extra = Array.init (n_dom - 1) (fun _ -> Domain.spawn worker) in
-     worker ();
-     Array.iter Domain.join extra
-   | `Eio ->
-     (* The CPU-bound render runs on an Eio executor pool of [n_dom] domains;
-        fibers submit tiles and blit each result back on the main domain.  Among
-        fibers the blit is atomic (no Eio suspension point inside it), so it
-        needs no lock.  This is the structure the S3 backend will reuse, with
-        fibers streaming each tile's bytes before submitting the CPU work. *)
-     Eio_main.run @@ fun env ->
-     Eio.Switch.run @@ fun sw ->
-     let pool =
-       Eio.Executor_pool.create ~sw ~domain_count:n_dom (Eio.Stdenv.domain_mgr env)
-     in
-     Eio.Fiber.List.iter ~max_fibers:n_dom
-       (fun tile ->
-         let result =
-           Eio.Executor_pool.submit_exn pool ~weight:1.0 (fun () -> render_one tile)
-         in
-         blit result; report ())
-       (Array.to_list tiles));
+
+  let renderer_of ~load ~pmap =
+    match mode with
+    | Last3 -> Channels [| -3; -2; -1 |]
+    | First3 -> Channels [| 0; 1; 2 |]
+    | Pca_mode ->
+      let keys = Array.to_list (Array.map (fun (_, _, k) -> k) tiles) in
+      compute_pca keys ~total_sample:100000 ~max_tiles:256 ~load ~pmap in
+
+  if is_s3 then begin
+    (* S3 backend: Eio fibers stream each tile's strided rows; the (cheap, on a
+       decimated tile) CPU render runs inline in the fiber.  Concurrency is the
+       fiber/connection count -- the measured throughput sweet spot (~64). *)
+    if endpoint = "" then (prerr_endline "--endpoint is required for s3:// roots"; exit 1);
+    let conc = if jobs > 0 then jobs else 64 in
+    Printf.printf "streaming from s3://%s  (%d concurrent, region=%s)\n%!"
+      s3_bucket conc region;
+    Eio_main.run @@ fun env ->
+    Eio.Switch.run @@ fun sw ->
+    let net = Eio.Stdenv.net env and clock = Eio.Stdenv.clock env in
+    let credentials =
+      match
+        S3.Credentials.default_chain
+          ?profile:(if profile = "" then None else Some profile) ()
+      with
+      | Ok c -> Some c | Error _ -> None in
+    let cfg =
+      S3.Client.make_config ~endpoint ~region ?credentials ~max_connections:conc ()
+    in
+    let client = S3.Client.create ~sw ~net ~clock cfg in
+    let load key =
+      let read ~offset ~len =
+        match
+          S3.Client.get_range client ~bucket:s3_bucket ~key ~first:offset
+            ~last:(offset + len - 1) ()
+        with
+        | Ok s -> s
+        | Error _ -> raise Exit
+      in
+      try match Npy.load_strided_reader ~read ~stride with Ok t -> Some t | Error _ -> None
+      with _ -> None in
+    let pmap f xs = Eio.Fiber.List.map ~max_fibers:conc f xs in
+    let renderer = renderer_of ~load ~pmap in
+    Eio.Fiber.List.iter ~max_fibers:conc
+      (fun tile -> blit (process ~renderer ~load tile); report ())
+      (Array.to_list tiles)
+  end else begin
+    let load key =
+      try match Npy.load_strided key ~stride with Ok t -> Some t | Error _ -> None
+      with _ -> None in
+    let renderer = renderer_of ~load ~pmap:List.map in
+    Printf.printf "rendering %d tiles across %d %s\n%!" total n_dom
+      (match engine with `Domain -> "domains" | `Eio -> "Eio workers");
+    (match engine with
+     | `Domain ->
+       (* Work-stealing across raw domains; blit + progress under a mutex. *)
+       let next = Atomic.make 0 in
+       let mtx = Mutex.create () in
+       let worker () =
+         let rec loop () =
+           let i = Atomic.fetch_and_add next 1 in
+           if i < total then begin
+             let result = process ~renderer ~load tiles.(i) in
+             Mutex.lock mtx; blit result; report (); Mutex.unlock mtx;
+             loop ()
+           end in
+         loop () in
+       let extra = Array.init (n_dom - 1) (fun _ -> Domain.spawn worker) in
+       worker ();
+       Array.iter Domain.join extra
+     | `Eio ->
+       (* CPU render on an Eio executor pool; fibers submit and blit results. *)
+       Eio_main.run @@ fun env ->
+       Eio.Switch.run @@ fun sw ->
+       let pool =
+         Eio.Executor_pool.create ~sw ~domain_count:n_dom (Eio.Stdenv.domain_mgr env)
+       in
+       Eio.Fiber.List.iter ~max_fibers:n_dom
+         (fun tile ->
+           let r =
+             Eio.Executor_pool.submit_exn pool ~weight:1.0
+               (fun () -> process ~renderer ~load tile)
+           in
+           blit r; report ())
+         (Array.to_list tiles))
+  end;
   if total > 0 then print_newline ();
 
   (* (b) write the canvas to a georeferenced GeoTIFF on disk (tiled+deflate),
@@ -525,11 +618,26 @@ let engine =
              the Eio path is the basis for the S3 streaming backend." in
   Arg.(value & opt (enum engines) `Domain & info [ "engine" ] ~docv:"ENGINE" ~doc)
 
+let endpoint =
+  let doc = "S3 endpoint URL (e.g. http://host:8080) for an $(b,s3://) root. \
+             Required when $(b,--root) is an s3:// URL." in
+  Arg.(value & opt string "" & info [ "endpoint" ] ~docv:"URL" ~doc)
+
+let region =
+  let doc = "S3 signing region for an $(b,s3://) root." in
+  Arg.(value & opt string "us-east-1" & info [ "region" ] ~docv:"REGION" ~doc)
+
+let profile =
+  let doc = "AWS credentials profile for an $(b,s3://) root (default: the \
+             $(b,AWS_PROFILE) environment variable, else anonymous)." in
+  Arg.(value & opt string "" & info [ "profile" ] ~docv:"NAME" ~doc)
+
 let cmd =
   let doc = "Geo-correct Tessera embedding mosaic" in
   let info = Cmd.info "mosaic" ~doc in
   Cmd.v info
     Term.(const run $ root $ lon0 $ lat0 $ lon1 $ lat1 $ nx $ ny $ res $ mode
-          $ dst_epsg $ out $ max_ram $ jobs $ oversample $ engine)
+          $ dst_epsg $ out $ max_ram $ jobs $ oversample $ engine
+          $ endpoint $ region $ profile)
 
 let () = exit (Cmd.eval cmd)

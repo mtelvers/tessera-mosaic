@@ -21,4 +21,5 @@
   npy
   eio
   eio_main
+  s3
   (cmdliner (>= 2.0))))
