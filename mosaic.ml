@@ -78,24 +78,36 @@ let pixel_scaled data scales c i =
 
 let scales_path npy_path = Filename.remove_extension npy_path ^ "_scales.npy"
 
-(* Fit a shared PCA basis from a sample of pixels across all tiles. *)
-let compute_pca tiles ~total_sample =
+(* Fit a shared PCA basis from a sample of pixels.  The basis only needs to be
+   representative, not exhaustive: sampling every tile in a large region means
+   loading hundreds of GB to keep a few pixels each.  Instead draw the sample
+   from a bounded random subset of [max_tiles] tiles, taking proportionally more
+   pixels from each. *)
+let compute_pca tiles ~total_sample ~max_tiles ~stride =
   Random.init 42;
-  let n_tiles = max 1 (List.length tiles) in
-  let per_tile = max 1 (total_sample / n_tiles) in
+  let arr = Array.of_list tiles in
+  let n_all = Array.length arr in
+  let n_use = min n_all (max 1 max_tiles) in
+  (* partial Fisher-Yates: move [n_use] random tiles to the front *)
+  for i = 0 to n_use - 1 do
+    let j = i + Random.int (n_all - i) in
+    let t = arr.(i) in arr.(i) <- arr.(j); arr.(j) <- t
+  done;
+  let per_tile = max 1 (total_sample / n_use) in
   let sample_tile path =
-    let data = ok (Npy.load path) in
-    let scales = ok (Npy.load (scales_path path)) in
+    let data = ok (Npy.load_strided path ~stride) in
+    let scales = ok (Npy.load_strided (scales_path path) ~stride) in
     let h, w, c = match data.Npy.shape with
       | [| h; w; c |] -> (h, w, c) | _ -> failwith "expected 3D array" in
     let np = h * w in
     let step = max 1 (np / per_tile) in
     let n = min per_tile (1 + (np - 1) / step) in
     (c, Array.init n (fun k -> pixel_scaled data scales c (k * step))) in
-  let batches = List.map (fun (_, _, path) -> sample_tile path) tiles in
+  let batches = List.init n_use (fun i -> let (_, _, p) = arr.(i) in sample_tile p) in
   let c = match batches with (c, _) :: _ -> c | [] -> 0 in
   let samples = Array.concat (List.map snd batches) in
   let ns = Array.length samples in
+  Printf.printf "pca: sampled %d of %d present tiles\n%!" n_use n_all;
   Printf.printf "pca: %d sample pixels x %d channels\n%!" ns c;
   let mean = Array.make c 0. in
   Array.iter (fun px -> for j = 0 to c - 1 do mean.(j) <- mean.(j) +. px.(j) done) samples;
@@ -131,50 +143,76 @@ let compute_pca tiles ~total_sample =
   done;
   Pca { mean; pcs; lo; hi }
 
-(* Build an in-memory georeferenced 3-band RGB dataset for one tile. *)
-let mem_tile ~renderer npy_path lon lat =
-  let data = ok (Npy.load npy_path) in
-  let h, w, c = match data.Npy.shape with
-    | [| h; w; c |] -> (h, w, c)
+(* Build an in-memory georeferenced 3-band RGB dataset for one tile.
+
+   [stride] decimates the native 10 m grid: only every [stride]-th row is read
+   from disk (via Npy.load_strided) and every [stride]-th column is kept, giving
+   a tile at [10*stride] m.  PCA/channel rendering is a per-pixel operation, so
+   computing it on the decimated grid and letting the warp resample is
+   equivalent in effect but reads ~stride x less data and does ~stride^2 x less
+   work.  [stride = 1] is full native resolution. *)
+let mem_tile ~renderer ~stride npy_path lon lat =
+  let data = ok (Npy.load_strided npy_path ~stride) in
+  let hh, w, c = match data.Npy.shape with
+    | [| hh; w; c |] -> (hh, w, c)
     | _ -> failwith (npy_path ^ ": expected 3D array") in
+  let ww = (w + stride - 1) / stride in        (* kept columns *)
+  let col_of xx = xx * stride in               (* native column for kept col xx *)
+  let px = float_of_int (10 * stride) in
   let e = utm_epsg lon lat in
   let (xmin, _, _, ymax) =
     bounds_4326_to e ~w:(lon -. 0.05) ~s:(lat -. 0.05) ~ee:(lon +. 0.05) ~n:(lat +. 0.05) in
   let drv = ok (Gdal.Driver.by_name "MEM") in
-  let ds = ok (Gdal.Driver.create drv ~filename:"" ~width:w ~height:h ~bands:3 Gdal.Byte) in
+  let ds = ok (Gdal.Driver.create drv ~filename:"" ~width:ww ~height:hh ~bands:3 Gdal.Byte) in
   ok (Gdal.Dataset.set_geo_transform ds
-        { origin_x = xmin; pixel_width = 10.; row_rotation = 0.;
-          origin_y = ymax; col_rotation = 0.; pixel_height = -10. });
+        { origin_x = xmin; pixel_width = px; row_rotation = 0.;
+          origin_y = ymax; col_rotation = 0.; pixel_height = -. px });
   ok (Gdal.Dataset.set_projection ds (wkt_of_epsg e));
   let bufs = Array.init 3 (fun _ ->
-    Bigarray.Array2.create Bigarray.int8_unsigned Bigarray.c_layout h w) in
+    Bigarray.Array2.create Bigarray.int8_unsigned Bigarray.c_layout hh ww) in
   (match renderer with
    | Channels idx ->
-     for y = 0 to h - 1 do
-       for x = 0 to w - 1 do
-         let off = ((y * w) + x) * c in
+     for y = 0 to hh - 1 do
+       for x = 0 to ww - 1 do
+         let off = ((y * w) + col_of x) * c in
          for b = 0 to 2 do
            Bigarray.Array2.set bufs.(b) y x (clamp_byte (Npy.get_int data (off + idx.(b)) + 128))
          done
        done
      done
    | Pca { mean; pcs; lo; hi } ->
-     let scales = ok (Npy.load (scales_path npy_path)) in
-     for y = 0 to h - 1 do
-       for x = 0 to w - 1 do
-         let i = (y * w) + x in
-         let ctr = sub (pixel_scaled data scales c i) mean in
-         for b = 0 to 2 do
-           let v = dot ctr pcs.(b) in
-           let byte = int_of_float (255. *. (v -. lo.(b)) /. (hi.(b) -. lo.(b) +. 1e-9)) in
-           Bigarray.Array2.set bufs.(b) y x (clamp_byte byte)
-         done
+     (* Centering is pulled out algebraically so the per-pixel loop allocates
+        nothing.  With px[j] = int8[j] * scale (scale a per-pixel scalar):
+          proj_b = dot(px - mean, pc_b)
+                 = scale * sum_j int8[j] * pc_b[j]  -  dot(mean, pc_b)
+        so we precompute dot(mean, pc_b) once and accumulate the three
+        component projections in a single pass over the channels. *)
+     let scales = ok (Npy.load_strided (scales_path npy_path) ~stride) in
+     let sc = Npy.to_float_array scales in
+     let p0 = pcs.(0) and p1 = pcs.(1) and p2 = pcs.(2) in
+     let md0 = dot mean p0 and md1 = dot mean p1 and md2 = dot mean p2 in
+     let stretch v lo hi = clamp_byte (int_of_float (255. *. (v -. lo) /. (hi -. lo +. 1e-9))) in
+     for y = 0 to hh - 1 do
+       for x = 0 to ww - 1 do
+         let i = (y * w) + col_of x in
+         let off = i * c in
+         let s0 = ref 0. and s1 = ref 0. and s2 = ref 0. in
+         for j = 0 to c - 1 do
+           let d = float_of_int (Npy.get_int data (off + j)) in
+           s0 := !s0 +. d *. p0.(j);
+           s1 := !s1 +. d *. p1.(j);
+           s2 := !s2 +. d *. p2.(j)
+         done;
+         let scale = sc.(i) in
+         Bigarray.Array2.set bufs.(0) y x (stretch (scale *. !s0 -. md0) lo.(0) hi.(0));
+         Bigarray.Array2.set bufs.(1) y x (stretch (scale *. !s1 -. md1) lo.(1) hi.(1));
+         Bigarray.Array2.set bufs.(2) y x (stretch (scale *. !s2 -. md2) lo.(2) hi.(2))
        done
      done);
   Array.iteri (fun bi buf ->
     let band = ok (Gdal.Dataset.get_band ds (bi + 1)) in
     ok (Gdal.RasterBand.write_region Gdal.BA_byte band
-          ~x_off:0 ~y_off:0 ~x_size:w ~y_size:h buf)
+          ~x_off:0 ~y_off:0 ~x_size:ww ~y_size:hh buf)
   ) bufs;
   ds
 
@@ -195,9 +233,20 @@ let axis_range c0 c1_opt n =
     let kmax = int_of_float (Float.floor (hi *. 10. -. eps)) in
     (kmin, kmax - kmin + 1)
 
-let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
+let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversample =
   if root = "" then (prerr_endline "--root is required"; exit 1);
+  (* Keep GDAL's own warp/IO single-threaded per call -- we get our parallelism
+     from running many tiles concurrently across domains instead. *)
+  Unix.putenv "GDAL_NUM_THREADS" "1";
   Gdal.init ();
+
+  (* Decimation stride: render each tile at ~[oversample]x the output resolution
+     rather than full native 10 m, then let the warp resample.  This cuts both
+     disk reads (only every stride-th row is loaded) and per-pixel work.  Capped
+     so a tile keeps a usable number of samples for the warp kernel. *)
+  let stride =
+    if oversample <= 0 then 1
+    else max 1 (min 200 (int_of_float (Float.floor (res /. 10. /. float_of_int oversample)))) in
 
   (* Resolve the RAM budget: <=0 means auto = 70% of usable system RAM,
      queried cross-platform via GDAL's CPLGetUsablePhysicalRAM. *)
@@ -225,8 +274,8 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
   let depsg = if dst_epsg <> 0 then dst_epsg
               else utm_epsg ((lon0 +. lon_max) /. 2.) ((lat0 +. lat_max) /. 2.) in
   Printf.printf "mode=%s  region %dx%d centres [%.2f,%.2f]..[%.2f,%.2f]  \
-                 target EPSG=%d  res=%.1fm\n%!"
-    (mode_to_string mode) nx ny lon0 lat0 lon_max lat_max depsg res;
+                 target EPSG=%d  res=%.1fm  tile stride=%d (%dm)\n%!"
+    (mode_to_string mode) nx ny lon0 lat0 lon_max lat_max depsg res stride (10 * stride);
 
   (* enumerate present tiles, ordered SW->NE *)
   let tiles =
@@ -240,7 +289,7 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
 
   let renderer = match mode with
     | Last3 -> Channels [| -3; -2; -1 |]   (* negative = resolved per-tile below *)
-    | Pca_mode -> compute_pca tiles ~total_sample:100000
+    | Pca_mode -> compute_pca tiles ~total_sample:100000 ~max_tiles:256 ~stride
     | First3 -> Channels [| 0; 1; 2 |] in
 
   let (x0, ymn, x1, ymx) =
@@ -264,17 +313,22 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
     let a = Bigarray.Array2.create Bigarray.int8_unsigned Bigarray.c_layout ch cw in
     Bigarray.Array2.fill a 0; a) in
 
-  let total = List.length tiles in
-  let t0 = Unix.gettimeofday () in
-  List.iteri (fun i (lon, lat, path) ->
+  let tiles = Array.of_list tiles in
+  let total = Array.length tiles in
+
+  (* Render + warp every tile, then blit it into the shared canvas.  Tiles are
+     independent, so the heavy part (load, PCA projection, warp) runs across
+     [n_dom] domains; only the blit into [canvas] is serialised under a mutex,
+     and it is cheap relative to the per-tile work. *)
+  let render_one (lon, lat, path) =
     (* resolve negative channel indices against this tile's channel count *)
     let renderer = match renderer with
       | Channels idx when Array.exists (fun i -> i < 0) idx ->
-        let data = ok (Npy.load path) in
-        let c = (match data.Npy.shape with [| _; _; c |] -> c | _ -> 0) in
+        let (_, _, shape) = ok (Npy.read_shape path) in
+        let c = (match shape with [| _; _; c |] -> c | _ -> 0) in
         Channels (Array.map (fun i -> if i < 0 then c + i else i) idx)
       | r -> r in
-    let src = mem_tile ~renderer path lon lat in
+    let src = mem_tile ~renderer ~stride path lon lat in
     let (tx0, ty0, tx1, ty1) =
       bounds_4326_to depsg ~w:(lon -. 0.05) ~s:(lat -. 0.05)
         ~ee:(lon +. 0.05) ~n:(lat +. 0.05) in
@@ -283,36 +337,65 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram =
     let row0 = max 0 (int_of_float (floor ((ymx -. ty1) /. res))) in
     let row1 = min ch (int_of_float (ceil ((ymx -. ty0) /. res))) in
     let bw = col1 - col0 and bh = row1 - row0 in
-    if bw > 0 && bh > 0 then begin
-      let te_xmin = x0 +. float_of_int col0 *. res in
-      let te_xmax = x0 +. float_of_int col1 *. res in
-      let te_ymax = ymx -. float_of_int row0 *. res in
-      let te_ymin = ymx -. float_of_int row1 *. res in
-      let opts = [ "-t_srs"; Printf.sprintf "EPSG:%d" depsg;
-                   "-te"; fs te_xmin; fs te_ymin; fs te_xmax; fs te_ymax;
-                   "-tr"; fs res; fs res; "-r"; "cubic"; "-of"; "MEM" ] in
-      let dst = ok (Gdal.Dataset.warp src ~dst_filename:"" opts) in
+    let result =
+      if bw > 0 && bh > 0 then begin
+        let te_xmin = x0 +. float_of_int col0 *. res in
+        let te_xmax = x0 +. float_of_int col1 *. res in
+        let te_ymax = ymx -. float_of_int row0 *. res in
+        let te_ymin = ymx -. float_of_int row1 *. res in
+        let opts = [ "-t_srs"; Printf.sprintf "EPSG:%d" depsg;
+                     "-te"; fs te_xmin; fs te_ymin; fs te_xmax; fs te_ymax;
+                     "-tr"; fs res; fs res; "-r"; "cubic"; "-of"; "MEM" ] in
+        let dst = ok (Gdal.Dataset.warp src ~dst_filename:"" opts) in
+        let bands = Array.init 3 (fun b ->
+          let band = ok (Gdal.Dataset.get_band dst (b + 1)) in
+          ok (Gdal.RasterBand.read_byte band ~x_off:0 ~y_off:0 ~x_size:bw ~y_size:bh)) in
+        Gdal.Dataset.close dst;
+        Some (row0, col0, bw, bh, bands)
+      end else None in
+    Gdal.Dataset.close src;
+    result in
+  let blit = function
+    | None -> ()
+    | Some (row0, col0, bw, bh, bands) ->
       for b = 0 to 2 do
-        let band = ok (Gdal.Dataset.get_band dst (b + 1)) in
-        let arr = ok (Gdal.RasterBand.read_byte band
-                        ~x_off:0 ~y_off:0 ~x_size:bw ~y_size:bh) in
+        let arr = bands.(b) and dst = canvas.(b) in
         for r = 0 to bh - 1 do
           for c = 0 to bw - 1 do
             let v = Bigarray.Array2.get arr r c in
-            if v <> 0 then Bigarray.Array2.set canvas.(b) (row0 + r) (col0 + c) v
+            if v <> 0 then Bigarray.Array2.set dst (row0 + r) (col0 + c) v
           done
         done
-      done;
-      Gdal.Dataset.close dst
-    end;
-    Gdal.Dataset.close src;
-    let done_ = i + 1 in
-    let el = Unix.gettimeofday () -. t0 in
-    let rate = float_of_int done_ /. el in
-    let eta = if rate > 0. then float_of_int (total - done_) /. rate else 0. in
-    Printf.printf "\r%s %d/%d tiles  %.1f tiles/s  ETA %s     %!"
-      spin.(i mod Array.length spin) done_ total rate (fmt_dur eta)
-  ) tiles;
+      done in
+
+  let n_dom = if jobs > 0 then jobs else Domain.recommended_domain_count () in
+  let n_dom = max 1 (min n_dom total) in
+  Printf.printf "rendering %d tiles across %d domains\n%!" total n_dom;
+  let t0 = Unix.gettimeofday () in
+  let next = Atomic.make 0 in
+  let done_ = Atomic.make 0 in
+  let mtx = Mutex.create () in
+  let worker () =
+    let rec loop () =
+      let i = Atomic.fetch_and_add next 1 in
+      if i < total then begin
+        let result = render_one tiles.(i) in
+        Mutex.lock mtx;
+        blit result;
+        let d = Atomic.fetch_and_add done_ 1 + 1 in
+        let el = Unix.gettimeofday () -. t0 in
+        let rate = float_of_int d /. el in
+        let eta = if rate > 0. then float_of_int (total - d) /. rate else 0. in
+        Printf.printf "\r%s %d/%d tiles  %.1f tiles/s  ETA %s     %!"
+          spin.(d mod Array.length spin) d total rate (fmt_dur eta);
+        Mutex.unlock mtx;
+        loop ()
+      end in
+    loop () in
+  (* spawn n_dom-1 extra domains; the current domain works too *)
+  let extra = Array.init (n_dom - 1) (fun _ -> Domain.spawn worker) in
+  worker ();
+  Array.iter Domain.join extra;
   if total > 0 then print_newline ();
 
   (* (b) write the canvas to a georeferenced GeoTIFF on disk (tiled+deflate),
@@ -402,11 +485,23 @@ let max_ram =
              system RAM." in
   Arg.(value & opt float 0.0 & info [ "max-ram" ] ~docv:"GB" ~doc)
 
+let jobs =
+  let doc = "Number of worker domains for the per-tile render/warp. \
+             0 (default) = auto (one per available core)." in
+  Arg.(value & opt int 0 & info [ "jobs"; "j" ] ~docv:"N" ~doc)
+
+let oversample =
+  let doc = "Render each tile at this many samples per output pixel before \
+             warping, instead of full 10 m native resolution. Higher = \
+             smoother but slower and more I/O; lower = faster. 1 keeps the \
+             tile near the output resolution; 0 forces full native resolution." in
+  Arg.(value & opt int 3 & info [ "oversample" ] ~docv:"N" ~doc)
+
 let cmd =
   let doc = "Geo-correct Tessera embedding mosaic" in
   let info = Cmd.info "mosaic" ~doc in
   Cmd.v info
     Term.(const run $ root $ lon0 $ lat0 $ lon1 $ lat1 $ nx $ ny $ res $ mode
-          $ dst_epsg $ out $ max_ram)
+          $ dst_epsg $ out $ max_ram $ jobs $ oversample)
 
 let () = exit (Cmd.eval cmd)
