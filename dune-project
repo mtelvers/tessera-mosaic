@@ -15,8 +15,10 @@
    int8 channels, derives each tile's UTM georeferencing from its filename, \
    and warps them onto one common grid with GDAL -- seamless across UTM zones.")
  (depends
-  (ocaml (>= 4.14))
+  (ocaml (>= 5.1))
   (dune (>= 3.0))
   gdal
   npy
+  eio
+  eio_main
   (cmdliner (>= 2.0))))

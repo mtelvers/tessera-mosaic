@@ -233,7 +233,7 @@ let axis_range c0 c1_opt n =
     let kmax = int_of_float (Float.floor (hi *. 10. -. eps)) in
     (kmin, kmax - kmin + 1)
 
-let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversample =
+let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversample engine =
   if root = "" then (prerr_endline "--root is required"; exit 1);
   (* Keep GDAL's own warp/IO single-threaded per call -- we get our parallelism
      from running many tiles concurrently across domains instead. *)
@@ -370,32 +370,53 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
 
   let n_dom = if jobs > 0 then jobs else Domain.recommended_domain_count () in
   let n_dom = max 1 (min n_dom total) in
-  Printf.printf "rendering %d tiles across %d domains\n%!" total n_dom;
+  Printf.printf "rendering %d tiles across %d %s\n%!" total n_dom
+    (match engine with `Domain -> "domains" | `Eio -> "Eio workers");
   let t0 = Unix.gettimeofday () in
-  let next = Atomic.make 0 in
   let done_ = Atomic.make 0 in
-  let mtx = Mutex.create () in
-  let worker () =
-    let rec loop () =
-      let i = Atomic.fetch_and_add next 1 in
-      if i < total then begin
-        let result = render_one tiles.(i) in
-        Mutex.lock mtx;
-        blit result;
-        let d = Atomic.fetch_and_add done_ 1 + 1 in
-        let el = Unix.gettimeofday () -. t0 in
-        let rate = float_of_int d /. el in
-        let eta = if rate > 0. then float_of_int (total - d) /. rate else 0. in
-        Printf.printf "\r%s %d/%d tiles  %.1f tiles/s  ETA %s     %!"
-          spin.(d mod Array.length spin) d total rate (fmt_dur eta);
-        Mutex.unlock mtx;
-        loop ()
-      end in
-    loop () in
-  (* spawn n_dom-1 extra domains; the current domain works too *)
-  let extra = Array.init (n_dom - 1) (fun _ -> Domain.spawn worker) in
-  worker ();
-  Array.iter Domain.join extra;
+  let report () =
+    let d = Atomic.fetch_and_add done_ 1 + 1 in
+    let el = Unix.gettimeofday () -. t0 in
+    let rate = float_of_int d /. el in
+    let eta = if rate > 0. then float_of_int (total - d) /. rate else 0. in
+    Printf.printf "\r%s %d/%d tiles  %.1f tiles/s  ETA %s     %!"
+      spin.(d mod Array.length spin) d total rate (fmt_dur eta) in
+  (match engine with
+   | `Domain ->
+     (* Work-stealing across raw domains; the blit into the shared canvas and
+        the progress print are serialised under a mutex. *)
+     let next = Atomic.make 0 in
+     let mtx = Mutex.create () in
+     let worker () =
+       let rec loop () =
+         let i = Atomic.fetch_and_add next 1 in
+         if i < total then begin
+           let result = render_one tiles.(i) in
+           Mutex.lock mtx; blit result; report (); Mutex.unlock mtx;
+           loop ()
+         end in
+       loop () in
+     let extra = Array.init (n_dom - 1) (fun _ -> Domain.spawn worker) in
+     worker ();
+     Array.iter Domain.join extra
+   | `Eio ->
+     (* The CPU-bound render runs on an Eio executor pool of [n_dom] domains;
+        fibers submit tiles and blit each result back on the main domain.  Among
+        fibers the blit is atomic (no Eio suspension point inside it), so it
+        needs no lock.  This is the structure the S3 backend will reuse, with
+        fibers streaming each tile's bytes before submitting the CPU work. *)
+     Eio_main.run @@ fun env ->
+     Eio.Switch.run @@ fun sw ->
+     let pool =
+       Eio.Executor_pool.create ~sw ~domain_count:n_dom (Eio.Stdenv.domain_mgr env)
+     in
+     Eio.Fiber.List.iter ~max_fibers:n_dom
+       (fun tile ->
+         let result =
+           Eio.Executor_pool.submit_exn pool ~weight:1.0 (fun () -> render_one tile)
+         in
+         blit result; report ())
+       (Array.to_list tiles));
   if total > 0 then print_newline ();
 
   (* (b) write the canvas to a georeferenced GeoTIFF on disk (tiled+deflate),
@@ -497,11 +518,18 @@ let oversample =
              tile near the output resolution; 0 forces full native resolution." in
   Arg.(value & opt int 3 & info [ "oversample" ] ~docv:"N" ~doc)
 
+let engine =
+  let engines = [ "domain", `Domain; "eio", `Eio ] in
+  let doc = "Parallelism engine for the per-tile render: $(b,domain) (raw \
+             domains, default) or $(b,eio) (Eio executor pool). Same result; \
+             the Eio path is the basis for the S3 streaming backend." in
+  Arg.(value & opt (enum engines) `Domain & info [ "engine" ] ~docv:"ENGINE" ~doc)
+
 let cmd =
   let doc = "Geo-correct Tessera embedding mosaic" in
   let info = Cmd.info "mosaic" ~doc in
   Cmd.v info
     Term.(const run $ root $ lon0 $ lat0 $ lon1 $ lat1 $ nx $ ny $ res $ mode
-          $ dst_epsg $ out $ max_ram $ jobs $ oversample)
+          $ dst_epsg $ out $ max_ram $ jobs $ oversample $ engine)
 
 let () = exit (Cmd.eval cmd)

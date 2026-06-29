@@ -9,10 +9,12 @@ license: "MIT"
 homepage: "https://github.com/mtelvers/tessera-mosaic"
 bug-reports: "https://github.com/mtelvers/tessera-mosaic/issues"
 depends: [
-  "ocaml" {>= "4.14"}
+  "ocaml" {>= "5.1"}
   "dune" {>= "3.0" & >= "3.0"}
   "gdal"
   "npy"
+  "eio"
+  "eio_main"
   "cmdliner" {>= "2.0"}
   "odoc" {with-doc}
 ]
