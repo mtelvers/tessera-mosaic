@@ -8,6 +8,15 @@ Each tile is a `(H, W, 128)` int8 embedding array stored per grid cell as
 channels as RGB and stitches a rectangular block of tiles into a single image.
 
 <p align="center">
+  <img src="docs/example-british-isles-pca.png" width="360" alt="British Isles PCA mosaic (pca, 1 km)"><br>
+  <em>British Isles &amp; Ireland — ~5,300 tiles, <code>--mode pca --res 1000</code> (Tessera
+  v1, 2024). A single shared PCA basis is fit across the whole region, so colours stay
+  comparable end to end: cyan uplands (Scottish Highlands, Welsh and Irish hills), pink/red
+  lowland and urban areas, green farmland. Decimated reads and parallel rendering make a
+  country-scale PCA mosaic a job of minutes.</em>
+</p>
+
+<p align="center">
   <img src="docs/example-amsterdam.png" width="300" alt="Amsterdam mosaic (first3, 60 m)"><br>
   <em>Amsterdam, 5×5 tiles, <code>--mode first3 --res 60</code>. The North Sea coast
   joins seamlessly across tile boundaries; the two black notches are sea cells with
@@ -60,19 +69,43 @@ tessera-mosaic --root <embeddings-root> \
 | `--res M` | output resolution in metres (default 20) |
 | `--mode` | `first3` (default), `last3`, or `pca` |
 | `--dst-epsg EPSG` | target CRS; `0` (default) auto-picks the UTM zone of the region centre. Use e.g. `27700` (OSGB) or `3857` for wide multi-zone regions |
-| `--out PNG` | output path |
+| `--oversample N` | samples per output pixel rendered before warping (default 3). Higher = smoother/slower; `1` ≈ output res; `0` forces full 10 m native |
+| `--jobs N` | parallel workers (default: one per core) |
+| `--engine` | `domain` (default, raw domains) or `eio` (Eio executor pool) |
+| `--out PNG` | output path (`.png` → PNG; otherwise a georeferenced GeoTIFF) |
+
+### Reading from S3
+
+`--root` may be an `s3://bucket/prefix` URL instead of a local directory, in which
+case tiles are streamed straight from object storage — only the decimated rows each
+tile needs are fetched, via HTTP byte-range requests, so a coarse mosaic transfers a
+few MB per tile rather than the whole ~150 MB object.
+
+```
+tessera-mosaic --root s3://tessera-embeddings/v1/global_0.1_degree_representation/2024 \
+  --endpoint https://s3.us-east-1.amazonaws.com --region us-east-1 \
+  --lon0=-11 --lat0=49.5 --lon1=2 --lat1=61 --mode pca --res 2000 --out uk.png
+```
+
+| flag | meaning |
+|------|---------|
+| `--endpoint URL` | S3 endpoint (required for `s3://`); e.g. an AWS or Ceph/RGW URL |
+| `--region` | signing region (default `us-east-1`) |
+| `--profile NAME` | AWS credentials profile (default: `AWS_PROFILE`, else anonymous for public buckets) |
 
 ### Render modes
 
 - **first3 / last3** — the chosen three int8 channels mapped directly `byte = int8 + 128`.
   No scales, no normalisation: the same absolute mapping for every tile (matches
   `genesis/bin/pca.ml`). Fast.
-- **pca** — fits a *single* PCA basis once across a ~100k-pixel sample of all tiles
-  in the region (dequantised by the per-pixel `_scales.npy`), then projects every
-  tile onto the shared top-3 components with a shared 2–98 percentile stretch. Colours
-  stay comparable across the whole mosaic (no per-tile seams). Heavier — the
-  per-pixel projection costs ~3 s/tile, so it suits towns/cities rather than
-  country-scale runs.
+- **pca** — fits a *single* PCA basis once from a ~100k-pixel sample of the region
+  (dequantised by the per-pixel `_scales.npy`), then projects every tile onto the
+  shared top-3 components with a shared 2–98 percentile stretch. Colours stay
+  comparable across the whole mosaic (no per-tile seams). Country-scale is fine: the
+  basis is sampled from a bounded subset of tiles (not every tile), the per-pixel
+  projection is allocation-free, and tiles render in parallel (`--jobs`). For output
+  much coarser than the native 10 m, `--oversample` decimates each tile on read so a
+  2 km mosaic reads ~1/60th of each tile.
 
 Cities sit inside one UTM zone, so the auto target is ideal. For a whole country,
 pass an appropriate national/continental CRS via `--dst-epsg`.

@@ -122,8 +122,10 @@ let compute_pca keys ~total_sample ~max_tiles ~load ~pmap =
   let c = match batches with (c, _) :: _ -> c | [] -> 0 in
   let samples = Array.concat (List.map snd batches) in
   let ns = Array.length samples in
-  Printf.printf "pca: sampled %d tiles (%d of %d candidates loaded)\n%!"
-    (List.length batches) (List.length batches) n_use;
+  Printf.printf "pca: sampled %d of %d candidate tiles\n%!" (List.length batches) n_use;
+  if ns = 0 then
+    failwith "pca: no sample tiles could be loaded -- is the region covered, \
+              and (for s3://) are the endpoint/region/credentials correct?";
   Printf.printf "pca: %d sample pixels x %d channels\n%!" ns c;
   let mean = Array.make c 0. in
   Array.iter (fun px -> for j = 0 to c - 1 do mean.(j) <- mean.(j) +. px.(j) done) samples;
