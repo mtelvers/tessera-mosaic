@@ -82,10 +82,15 @@ tile needs are fetched, via HTTP byte-range requests, so a coarse mosaic transfe
 few MB per tile rather than the whole ~150 MB object.
 
 ```
+# the public Tessera bucket is in us-west-2; reads are anonymous
 tessera-mosaic --root s3://tessera-embeddings/v1/global_0.1_degree_representation/2024 \
-  --endpoint https://s3.us-east-1.amazonaws.com --region us-east-1 \
+  --endpoint https://s3.us-west-2.amazonaws.com --region us-west-2 \
   --lon0=-11 --lat0=49.5 --lon1=2 --lat1=61 --mode pca --res 2000 --out uk.png
 ```
+
+Point `--region`/`--endpoint` at the bucket's actual region. A wrong region still
+works — the client follows S3's region redirect — but pays an extra round trip per
+connection, so name the right one.
 
 | flag | meaning |
 |------|---------|
