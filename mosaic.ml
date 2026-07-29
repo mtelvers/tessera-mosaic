@@ -20,7 +20,10 @@
    - pca : a single PCA basis is fit once across a sample of ALL tiles in the
      region (dequantised by the per-pixel scales), then every tile is projected
      onto the shared top-3 components and stretched by a shared 2-98 percentile
-     range -- so colours stay comparable across the whole mosaic. *)
+     range -- so colours stay comparable across the whole mosaic.  The fitted
+     basis can be written with --pca-save and reused with --pca-load, so two
+     datasets (e.g. v1.1 vs v1.1-mcd43) render with a common basis and their
+     mosaics are colour-comparable to each other. *)
 
 let ok = function Ok x -> x | Error m -> failwith m
 
@@ -161,6 +164,43 @@ let compute_pca keys ~total_sample ~max_tiles ~load ~pmap =
   done;
   Pca { mean; pcs; lo; hi }
 
+(* Plain-text basis file: a header with the channel count, then one
+   space-separated row per vector.  %.17g round-trips doubles exactly, so a
+   saved basis reloads bit-identical. *)
+let write_pca path = function
+  | Channels _ -> ()
+  | Pca { mean; pcs; lo; hi } ->
+    let oc = open_out path in
+    let row name v =
+      output_string oc name;
+      Array.iter (fun x -> Printf.fprintf oc " %.17g" x) v;
+      output_char oc '\n' in
+    Printf.fprintf oc "tessera-pca 1 %d\n" (Array.length mean);
+    row "mean" mean; row "pc0" pcs.(0); row "pc1" pcs.(1); row "pc2" pcs.(2);
+    row "lo" lo; row "hi" hi;
+    close_out oc
+
+let read_pca path =
+  let ic = open_in path in
+  let c =
+    try Scanf.sscanf (input_line ic) "tessera-pca 1 %d" Fun.id
+    with _ -> failwith (path ^ ": not a tessera-pca v1 basis file") in
+  let row name n =
+    match String.split_on_char ' ' (input_line ic) with
+    | tag :: rest when tag = name && List.length rest = n ->
+      Array.of_list (List.map float_of_string rest)
+    | _ -> failwith (Printf.sprintf "%s: malformed %s row" path name) in
+  (* bind each row separately: array/`and` element order is unspecified and
+     each [row] call consumes a line *)
+  let mean = row "mean" c in
+  let pc0 = row "pc0" c in
+  let pc1 = row "pc1" c in
+  let pc2 = row "pc2" c in
+  let lo = row "lo" 3 in
+  let hi = row "hi" 3 in
+  close_in ic;
+  Pca { mean; pcs = [| pc0; pc1; pc2 |]; lo; hi }
+
 (* Build an in-memory georeferenced 3-band RGB dataset for one tile from its
    already-loaded (row-decimated) [data] array and, for PCA, [scales].
 
@@ -208,6 +248,9 @@ let mem_tile ~renderer ~stride ~data ?scales lon lat =
                  = scale * sum_j int8[j] * pc_b[j]  -  dot(mean, pc_b)
         so we precompute dot(mean, pc_b) once and accumulate the three
         component projections in a single pass over the channels. *)
+     if Array.length mean <> c then
+       failwith (Printf.sprintf "pca: basis has %d channels but tile has %d"
+                   (Array.length mean) c);
      let sc = match scales with
        | Some s -> Npy.to_float_array s
        | None -> failwith "pca: scales required" in
@@ -255,9 +298,11 @@ let axis_range c0 c1_opt n =
     let kmax = int_of_float (Float.floor (hi *. 10. -. eps)) in
     (kmin, kmax - kmin + 1)
 
-let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversample engine
-    endpoint region profile =
+let run root lon0 lat0 lon1 lat1 nx ny res mode pca_save pca_load dst_epsg out max_ram jobs
+    oversample engine endpoint region profile =
   if root = "" then (prerr_endline "--root is required"; exit 1);
+  if (pca_save <> None || pca_load <> None) && mode <> Pca_mode then
+    (prerr_endline "--pca-save/--pca-load require --mode pca"; exit 1);
   (* Keep GDAL's own warp/IO single-threaded per call -- we get our parallelism
      from running many tiles concurrently across domains instead. *)
   Unix.putenv "GDAL_NUM_THREADS" "1";
@@ -432,8 +477,17 @@ let run root lon0 lat0 lon1 lat1 nx ny res mode dst_epsg out max_ram jobs oversa
     | Last3 -> Channels [| -3; -2; -1 |]
     | First3 -> Channels [| 0; 1; 2 |]
     | Pca_mode ->
-      let keys = Array.to_list (Array.map (fun (_, _, k) -> k) tiles) in
-      compute_pca keys ~total_sample:100000 ~max_tiles:256 ~load ~pmap in
+      let r = match pca_load with
+        | Some path ->
+          Printf.printf "pca: loaded shared basis from %s\n%!" path;
+          read_pca path
+        | None ->
+          let keys = Array.to_list (Array.map (fun (_, _, k) -> k) tiles) in
+          compute_pca keys ~total_sample:100000 ~max_tiles:256 ~load ~pmap in
+      Option.iter (fun path ->
+        write_pca path r;
+        Printf.printf "pca: saved basis to %s\n%!" path) pca_save;
+      r in
 
   if is_s3 then begin
     (* S3 backend: Eio fibers stream each tile's strided rows; the (cheap, on a
@@ -586,6 +640,17 @@ let mode =
              (shared PCA basis across the region)." in
   Arg.(value & opt (enum modes) First3 & info [ "mode" ] ~docv:"MODE" ~doc)
 
+let pca_save =
+  let doc = "Write the fitted PCA basis (mean, components, stretch range) to \
+             $(docv) for reuse via $(b,--pca-load). Requires $(b,--mode pca)." in
+  Arg.(value & opt (some string) None & info [ "pca-save" ] ~docv:"FILE" ~doc)
+
+let pca_load =
+  let doc = "Load the PCA basis from $(docv) instead of fitting one, so \
+             different datasets (or runs) share a common basis and their \
+             mosaics are colour-comparable. Requires $(b,--mode pca)." in
+  Arg.(value & opt (some string) None & info [ "pca-load" ] ~docv:"FILE" ~doc)
+
 let dst_epsg =
   let doc = "Target CRS EPSG code (0 = auto: UTM zone of region centre)." in
   Arg.(value & opt int 0 & info [ "dst-epsg" ] ~docv:"EPSG" ~doc)
@@ -639,7 +704,7 @@ let cmd =
   let info = Cmd.info "mosaic" ~doc in
   Cmd.v info
     Term.(const run $ root $ lon0 $ lat0 $ lon1 $ lat1 $ nx $ ny $ res $ mode
-          $ dst_epsg $ out $ max_ram $ jobs $ oversample $ engine
-          $ endpoint $ region $ profile)
+          $ pca_save $ pca_load $ dst_epsg $ out $ max_ram $ jobs $ oversample
+          $ engine $ endpoint $ region $ profile)
 
 let () = exit (Cmd.eval cmd)
