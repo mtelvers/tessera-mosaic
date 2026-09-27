@@ -2,4 +2,12 @@
  (name mosaic)
  (public_name tessera-mosaic)
  (package tessera-mosaic)
+ (modules mosaic)
  (libraries gdal npy unix bigarray cmdliner eio eio_main s3))
+
+(executable
+ (name coverage)
+ (public_name tessera-coverage)
+ (package tessera-mosaic)
+ (modules coverage)
+ (libraries gdal zarr zarr-blosc yojson unix bigarray cmdliner eio eio_main s3))

@@ -22,4 +22,7 @@
   eio
   eio_main
   s3
+  zarr
+  zarr-blosc
+  yojson
   (cmdliner (>= 2.0))))
